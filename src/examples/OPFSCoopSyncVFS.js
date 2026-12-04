@@ -5,6 +5,10 @@ import * as VFS from '../VFS.js';
 const DEFAULT_TEMPORARY_FILES = 10;
 const LOCK_NOTIFY_INTERVAL = 1000;
 
+// A busy timeout of 0 still waits this long, so a terminated connection's
+// lock can be recovered. A connection that set a timeout waits only that long.
+const LOCK_WAIT_MS = 3000;
+
 // A connection terminated mid-call releases its Web Lock at once and its
 // access handles only later: from a few ms to about a second, depending on
 // the engine, the platform and what the worker was doing. The next lock
@@ -28,6 +32,7 @@ class File {
   /** @type {FileSystemSyncAccessHandle} */ accessHandle;
 
   /** @type {PersistentFile?} */ persistentFile;
+  /** @type {number} */ busyTimeout = 0;
 
   constructor(path, flags) {
     this.path = path;
@@ -474,7 +479,7 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
         file.persistentFile.handleRequestChannel.onmessage = null;
       };
 
-      this.#requestAccessHandle(file);
+      this.#requestAccessHandle(file, file.busyTimeout > 0 ? file.busyTimeout : LOCK_WAIT_MS);
       this.log?.('returning SQLITE_BUSY');
       file.persistentFile.isLockBusy = true;
       return VFS.SQLITE_BUSY;
@@ -538,6 +543,12 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
                 throw new Error('journal_mode must be "off", "memory", "delete", or "wal"');
               }
               break;
+            case 'busy_timeout':
+              if (value !== null) {
+                file.busyTimeout = Math.max(0, parseInt(value, 10) || 0);
+                return VFS.SQLITE_OK;
+              }
+              break;
           }
           break;
       }
@@ -579,16 +590,20 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
   }
 
   /**
-   * @param {File} file 
+   * @param {File} file
+   * @param {number} [waitMs]
    */
-  #requestAccessHandle(file) {
+  #requestAccessHandle(file, waitMs = LOCK_WAIT_MS) {
     console.assert(!file.persistentFile.handleLockReleaser);
     if (!file.persistentFile.isRequestInProgress) {
       file.persistentFile.isRequestInProgress = true;
       this._module.retryOps.push((async () => {
         // Acquire the Web Lock.
-        file.persistentFile.handleLockReleaser = await this.#acquireLock(file.persistentFile);
         try {
+          file.persistentFile.handleLockReleaser = await this.#acquireLock(file.persistentFile, waitMs);
+          if (!file.persistentFile.handleLockReleaser) {
+            return;
+          }
           // Get access handles for the database and releated files in parallel.
           this.log?.(`creating access handles for ${file.path}`)
           // Settle them all before reporting a failure: Promise.all rejects as
@@ -659,6 +674,11 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
    * @param {File} file 
    */
   #releaseAccessHandle(file) {
+    const releaser = file.persistentFile.handleLockReleaser;
+    file.persistentFile.handleLockReleaser = null;
+    releaser?.();
+    this.log?.(`lock released for ${file.path}`)
+
     DB_RELATED_FILE_SUFFIXES.forEach(suffix => {
       const persistentFile = this.persistentFiles.get(file.path + suffix);
       if (persistentFile) {
@@ -667,17 +687,14 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
       }
     });
     this.log?.(`access handles closed for ${file.path}`)
-
-    file.persistentFile.handleLockReleaser?.();
-    file.persistentFile.handleLockReleaser = null;
-    this.log?.(`lock released for ${file.path}`)
   }
 
   /**
-   * @param {PersistentFile} persistentFile 
-   * @returns  {Promise<function>} lock releaser
+   * @param {PersistentFile} persistentFile
+   * @param {number} waitMs
+   * @returns {Promise<function>} lock releaser
    */
-  #acquireLock(persistentFile) {
+  #acquireLock(persistentFile, waitMs) {
     return new Promise(resolve => {
       // Tell other connections we want the access handle.
       const lockName = persistentFile.handleRequestChannel.name;
@@ -688,13 +705,27 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
       const notifyId = setInterval(notify, LOCK_NOTIFY_INTERVAL);
       setTimeout(notify);
 
+      let settled = false;
+      let timer = null;
+      const finish = releaser => {
+        if (settled) {
+          releaser?.();
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(notifyId);
+        resolve(releaser);
+      };
+      const abort = new AbortController();
+      timer = setTimeout(() => abort.abort(), waitMs);
+
       this.log?.(`lock requested: ${lockName}`)
-      navigator.locks.request(lockName, lock => {
+      navigator.locks.request(lockName, { signal: abort.signal }, lock => {
         // We have the lock. Stop asking other connections for it.
         this.log?.(`lock acquired: ${lockName}`, lock);
-        clearInterval(notifyId);
-        return new Promise(resolve);
-      });
+        return new Promise(release => finish(release));
+      }).catch(() => finish(null));
     });
   }
 }
