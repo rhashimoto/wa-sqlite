@@ -534,8 +534,8 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
           switch (key.toLowerCase()) {
             case 'journal_mode':
               if (value &&
-                  !['off', 'memory', 'delete', 'wal'].includes(value.toLowerCase())) {
-                throw new Error('journal_mode must be "off", "memory", "delete", or "wal"');
+                  !['off', 'memory', 'delete', 'truncate', 'persist', 'wal'].includes(value.toLowerCase())) {
+                throw new Error('journal_mode must be "off", "memory", "delete", "truncate", "persist", or "wal"');
               }
               break;
           }
