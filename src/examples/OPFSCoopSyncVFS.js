@@ -4,6 +4,9 @@ import * as VFS from '../VFS.js';
 
 const DEFAULT_TEMPORARY_FILES = 10;
 const LOCK_NOTIFY_INTERVAL = 1000;
+
+// A busy timeout of 0 still waits this long, so a terminated connection's
+// lock can be recovered. A connection that set a timeout waits only that long.
 const LOCK_WAIT_MS = 3000;
 
 // A connection terminated mid-call releases its Web Lock at once and its
@@ -587,7 +590,8 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
   }
 
   /**
-   * @param {File} file 
+   * @param {File} file
+   * @param {number} [waitMs]
    */
   #requestAccessHandle(file, waitMs = LOCK_WAIT_MS) {
     console.assert(!file.persistentFile.handleLockReleaser);
@@ -686,8 +690,9 @@ export class OPFSCoopSyncVFS extends FacadeVFS {
   }
 
   /**
-   * @param {PersistentFile} persistentFile 
-   * @returns  {Promise<function>} lock releaser
+   * @param {PersistentFile} persistentFile
+   * @param {number} waitMs
+   * @returns {Promise<function>} lock releaser
    */
   #acquireLock(persistentFile, waitMs) {
     return new Promise(resolve => {

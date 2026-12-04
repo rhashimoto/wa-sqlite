@@ -3,6 +3,12 @@ import * as Comlink from 'comlink';
 const BUSY_BOUND_MS = 1000;
 const OPEN_BOUND_MS = 5000;
 
+/**
+ * A held write lock must not keep another connection waiting past
+ * busy_timeout, and an exclusive holder must make a second open fail
+ * while it stays open.
+ * @param {{ build: string, config: string }} params
+ */
 export function vfs_lock_wait({ build, config }) {
   describe('vfs_lock_wait', function() {
     const terminators = [];
@@ -10,6 +16,7 @@ export function vfs_lock_wait({ build, config }) {
       for (const terminate of terminators.splice(0)) terminate();
     });
 
+    // Each connection is in a worker of its own.
     async function open(filename) {
       const { sqlite3, terminate } = await connect(build, config);
       terminators.push(terminate);
@@ -28,6 +35,8 @@ export function vfs_lock_wait({ build, config }) {
       await rows(holder.sqlite3, holder.db, 'CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1);');
       const writer = await open(filename);
       await rows(writer.sqlite3, writer.db, 'PRAGMA busy_timeout=300');
+
+      // The holder stays in the transaction while the writer waits.
       await rows(holder.sqlite3, holder.db, 'BEGIN IMMEDIATE; UPDATE t SET x = 2;');
 
       const started = Date.now();
@@ -37,9 +46,10 @@ export function vfs_lock_wait({ build, config }) {
       } catch (e) {
         message = e.message;
       }
-      expect(message).toContain('locked');
-      expect(Date.now() - started).toBeLessThan(BUSY_BOUND_MS);
+      const elapsed = Date.now() - started;
       await rows(holder.sqlite3, holder.db, 'ROLLBACK');
+
+      // The timed-out write must not have committed.
       const deadline = Date.now() + 8000;
       let value;
       while (true) {
@@ -47,10 +57,18 @@ export function vfs_lock_wait({ build, config }) {
           value = await rows(writer.sqlite3, writer.db, 'SELECT x FROM t');
           break;
         } catch (e) {
-          if (!String(e.message).includes('locked') || Date.now() >= deadline) throw e;
+          if (e.message !== 'database is locked' || Date.now() >= deadline) throw e;
         }
       }
-      expect(value).toEqual([[1]]);
+      expect({
+        message,
+        withinBound: elapsed < BUSY_BOUND_MS,
+        value,
+      }).toEqual({
+        message: 'database is locked',
+        withinBound: true,
+        value: [[1]],
+      });
     });
 
     it('should not leave a second open waiting for an exclusive holder to close', async function() {
@@ -60,6 +78,8 @@ export function vfs_lock_wait({ build, config }) {
       const other = await connect(build, config);
       terminators.push(other.terminate);
 
+      // The holder stays open. The second open must fail without waiting
+      // for that holder to close.
       const started = Date.now();
       let opened = false;
       let message = null;
@@ -69,14 +89,28 @@ export function vfs_lock_wait({ build, config }) {
       } catch (e) {
         message = e.message;
       }
-      expect(opened).toBe(false);
-      expect(message).toContain('locked');
-      expect(Date.now() - started).toBeLessThan(OPEN_BOUND_MS);
-      expect(await rows(holder.sqlite3, holder.db, 'SELECT x FROM t')).toEqual([[1]]);
+      const elapsed = Date.now() - started;
+      expect({
+        opened,
+        message,
+        withinBound: elapsed < OPEN_BOUND_MS,
+        holder: await rows(holder.sqlite3, holder.db, 'SELECT x FROM t'),
+      }).toEqual({
+        opened: false,
+        message: 'database is locked',
+        withinBound: true,
+        holder: [[1]],
+      });
     });
   });
 }
 
+/**
+ * Starts a test worker and returns its SQLite API with a way to terminate
+ * the worker directly, whatever TestContext.destroy() does first.
+ * @param {string} build
+ * @param {string} config
+ */
 async function connect(build, config) {
   const url = new URL('./test-worker.js', import.meta.url);
   url.searchParams.set('build', build);
@@ -85,8 +119,9 @@ async function connect(build, config) {
   const worker = new Worker(url, { type: 'module' });
   const port = await new Promise((resolve, reject) => {
     worker.addEventListener('message', ({ data, ports }) => {
-      if (ports[0]) resolve(ports[0]);
-      else {
+      if (ports[0]) {
+        resolve(ports[0]);
+      } else {
         worker.terminate();
         reject(Object.assign(new Error(data?.message), data));
       }
