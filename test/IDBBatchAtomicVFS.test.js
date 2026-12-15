@@ -11,6 +11,7 @@ import { supportsStorageBuckets } from "./customFactory.js";
 
 import SQLiteESMFactory from '../dist/wa-sqlite-async.mjs';
 import * as SQLite from '../src/sqlite-api.js';
+import * as VFS from '../src/VFS.js';
 import { IDBBatchAtomicVFS } from "../src/examples/IDBBatchAtomicVFS.js";
 
 const CONFIG = 'IDBBatchAtomicVFS';
@@ -88,6 +89,100 @@ describe(CONFIG, function() {
     await vfs.close();
 
     await idbX(indexedDB.deleteDatabase('test'));
+  });
+
+  it('should release the lock when IndexedDB fails', async function() {
+    const name = 'test-lock-failure';
+    await idbX(indexedDB.deleteDatabase(name));
+
+    const vfs = await IDBBatchAtomicVFS.create(name, {});
+    const flags = VFS.SQLITE_OPEN_CREATE | VFS.SQLITE_OPEN_READWRITE | VFS.SQLITE_OPEN_MAIN_DB;
+    const pOut = new DataView(new ArrayBuffer(4));
+    const held = async () => (await navigator.locks.query()).held
+      .filter(lock => lock.name.includes(name)).length;
+    const failing = async f => {
+      const get = IDBObjectStore.prototype.get;
+      IDBObjectStore.prototype.get = () => { throw new DOMException('test', 'UnknownError'); };
+      try {
+        return await f();
+      } finally {
+        IDBObjectStore.prototype.get = get;
+      }
+    };
+    expect(await vfs.jOpen('/db', 1, flags, pOut)).toBe(VFS.SQLITE_OK);
+
+    expect(await failing(() => vfs.jLock(1, VFS.SQLITE_LOCK_SHARED)))
+      .toBe(VFS.SQLITE_IOERR_LOCK);
+    expect(await held()).toBe(0);
+
+    expect(await vfs.jLock(1, VFS.SQLITE_LOCK_SHARED)).toBe(VFS.SQLITE_OK);
+    expect(await failing(() => vfs.jAccess('/other', 0, pOut)))
+      .toBe(VFS.SQLITE_IOERR_ACCESS);
+    expect(await vfs.jUnlock(1, VFS.SQLITE_LOCK_NONE)).toBe(VFS.SQLITE_IOERR_UNLOCK);
+    expect(await held()).toBe(0);
+
+    expect(await vfs.jLock(1, VFS.SQLITE_LOCK_SHARED)).toBe(VFS.SQLITE_OK);
+    expect(await vfs.jUnlock(1, VFS.SQLITE_LOCK_NONE)).toBe(VFS.SQLITE_OK);
+
+    await vfs.close();
+    await idbX(indexedDB.deleteDatabase(name));
+  });
+
+  it('should clear write state when the lock is released', async function() {
+    const name = 'test-failed-write';
+    await idbX(indexedDB.deleteDatabase(name));
+
+    const module = await SQLiteESMFactory();
+    const sqlite3 = SQLite.Factory(module);
+    const vfs = await IDBBatchAtomicVFS.create(name, module);
+    // @ts-ignore
+    sqlite3.vfs_register(vfs, false);
+    const db = await sqlite3.open_v2('demo', undefined, name);
+
+    await sqlite3.exec(db, `
+      CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+        INSERT INTO t SELECT i, printf('%0600d', i) FROM n;
+      PRAGMA cache_size=4;
+      BEGIN;
+    `);
+
+    const { put, get } = IDBObjectStore.prototype;
+    let puts = 0;
+    IDBObjectStore.prototype.put = function(...args) {
+      if (++puts > 25) throw new DOMException('test', 'UnknownError');
+      return put.apply(this, args);
+    };
+    IDBObjectStore.prototype.get = function(...args) {
+      if (puts > 25) throw new DOMException('test', 'UnknownError');
+      return get.apply(this, args);
+    };
+    let failed = false;
+    try {
+      await sqlite3.exec(db, `UPDATE t SET v = v || 'y'`);
+    } catch {
+      failed = true;
+    } finally {
+      IDBObjectStore.prototype.put = put;
+      IDBObjectStore.prototype.get = get;
+    }
+    expect(failed).toBeTrue();
+
+    for (const file of vfs.mapIdToFile.values()) {
+      expect(file.rollback).toBeFalsy();
+      expect(file.changedPages.size).toBe(0);
+    }
+
+    const rows = [];
+    await sqlite3.exec(db, `
+      PRAGMA integrity_check;
+      SELECT count(*), sum(length(v)) FROM t;
+    `, row => rows.push(row[0]));
+    expect(rows).toEqual(['ok', 300]);
+
+    await sqlite3.close(db);
+    await vfs.close();
+    await idbX(indexedDB.deleteDatabase(name));
   });
 });
 

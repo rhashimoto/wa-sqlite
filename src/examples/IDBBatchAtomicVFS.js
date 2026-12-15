@@ -461,35 +461,42 @@ export class IDBBatchAtomicVFS extends WebLocksMixin(FacadeVFS) {
     const result = await super.jLock(fileId, lockType);
 
     if (lockType === VFS.SQLITE_LOCK_SHARED) {
-      // Update metadata.
-      file.metadata = await this.#idb.q(async ({ metadata, blocks }) => {
-        // @ts-ignore
-        /** @type {Metadata} */ const m = await metadata.get(file.path);
-        if (m.pendingVersion) {
-          console.warn(`removing failed transaction ${m.pendingVersion}`);
-          await new Promise((resolve, reject) => {
-            const range = IDBKeyRange.bound([m.name, -Infinity], [m.name, Infinity]);
-            const request = blocks.openCursor(range);
-            request.onsuccess = () => {
-              const cursor = request.result;
-              if (cursor) {
-                const block = cursor.value;
-                if (block.version < m.version) {
-                  cursor.delete();
+      try {
+        // Update metadata.
+        file.metadata = await this.#idb.q(async ({ metadata, blocks }) => {
+          // @ts-ignore
+          /** @type {Metadata} */ const m = await metadata.get(file.path);
+          if (m.pendingVersion) {
+            console.warn(`removing failed transaction ${m.pendingVersion}`);
+            await new Promise((resolve, reject) => {
+              const range = IDBKeyRange.bound([m.name, -Infinity], [m.name, Infinity]);
+              const request = blocks.openCursor(range);
+              request.onsuccess = () => {
+                const cursor = request.result;
+                if (cursor) {
+                  const block = cursor.value;
+                  if (block.version < m.version) {
+                    cursor.delete();
+                  }
+                  cursor.continue();
+                } else {
+                  resolve();
                 }
-                cursor.continue();
-              } else {
-                resolve();
-              }
-            };
-            request.onerror = () => reject(request.error);
-          })
+              };
+              request.onerror = () => reject(request.error);
+            })
 
-          delete m.pendingVersion;
-          metadata.put(m);
-        }
-        return m;
-      }, 'rw', file.txOptions);
+            delete m.pendingVersion;
+            metadata.put(m);
+          }
+          return m;
+        }, 'rw', file.txOptions);
+      } catch (e) {
+        this.lastError = e;
+        this.#idb.reset();
+        await super.jUnlock(fileId, VFS.SQLITE_LOCK_NONE);
+        return VFS.SQLITE_IOERR_LOCK;
+      }
     }
     return result;
   }
@@ -500,13 +507,26 @@ export class IDBBatchAtomicVFS extends WebLocksMixin(FacadeVFS) {
    * @returns {Promise<number>}
    */
   async jUnlock(fileId, lockType) {
+    let failed = false;
     if (lockType === VFS.SQLITE_LOCK_NONE) {
       const file = this.mapIdToFile.get(fileId);
-      await this.#idb.sync(file.synchronous === 'full');
+      try {
+        await this.#idb.sync(file.synchronous === 'full');
+      } catch (e) {
+        this.lastError = e;
+        this.#idb.reset();
+        failed = true;
+      }
+      if (file) {
+        file.rollback = null;
+        file.changedPages.clear();
+        file.needsMetadataSync = false;
+      }
     }
 
     // Call the actual unlock implementation.
-    return super.jUnlock(fileId, lockType);
+    const result = await super.jUnlock(fileId, lockType);
+    return failed ? VFS.SQLITE_IOERR_UNLOCK : result;
   }
 
   /**
