@@ -3,6 +3,10 @@ This project does not use code from [SQL.js](https://sql.js.org/#/), but is insp
 
 This project uses or derives material from the following sources.
 
+## SQLite extension functions
+Liam Healy contributed `extension-functions.c` to the [SQLite contributed files archive](https://www.sqlite.org/src/ext/contrib/).
+The copy in `src/` has SHA3-256 digest `ee39ddf5eaa21e1d0ebcbceeab42822dd0c4f82d8039ce173fd4814807faabfa`.
+
 ## [sqlite-wasm](https://github.com/mandel59/sqlite-wasm)
 Copyright 2017 Ryusei Yamaguchi
 
